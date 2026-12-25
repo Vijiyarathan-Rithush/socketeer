@@ -133,6 +133,94 @@ final class ConcurrencyIT
     }
 
     @Test
+    void reusesCapacityWhenHandlersFinishOutOfOrder() throws Exception
+    {
+        final ConcurrentLinkedQueue<Thread> workers = new ConcurrentLinkedQueue<>();
+        final Server server = server().maxConnections(3).handle(connection ->
+        {
+            workers.add(Thread.currentThread());
+            connection.output().write(42);
+            connection.input().read();
+        }).build();
+        try (server)
+        {
+            server.start();
+            final Client client = client(server).build();
+            try (final Connection first = client.connect();
+                 final Connection middle = client.connect();
+                 final Connection tail = client.connect())
+            {
+                assertEquals(42, first.input().read());
+                assertEquals(42, middle.input().read());
+                assertEquals(42, tail.input().read());
+                assertEquals(3, server.activeConnections());
+                middle.shutdownOutput();
+                assertEquals(-1, middle.input().read());
+                awaitCount(server, 2);
+                try (final Connection replacement = client.connect())
+                {
+                    assertEquals(42, replacement.input().read());
+                    assertEquals(3, server.activeConnections());
+                    tail.shutdownOutput();
+                    assertEquals(-1, tail.input().read());
+                    awaitCount(server, 2);
+                    server.close();
+                    assertEquals(-1, first.input().read());
+                    assertEquals(-1, replacement.input().read());
+                }
+            }
+        }
+        assertTrue(server.awaitTermination(WAIT));
+        assertEquals(0, server.activeConnections());
+        assertEquals(4, workers.size());
+        for (final Thread worker : workers)
+        {
+            assertTrue(worker.join(WAIT));
+        }
+    }
+
+    @Test
+    void immediateShutdownAfterAdmissionLeavesNoUnpairedEvents() throws Exception
+    {
+        for (int attempt = 0; attempt < 32; attempt++)
+        {
+            final ConcurrentLinkedQueue<Event> events = new ConcurrentLinkedQueue<>();
+            final Server server = server().onEvent(events::add)
+                    .handle(connection -> connection.input().read()).build();
+            try (server)
+            {
+                server.start();
+                try (final Connection connection = client(server).build().connect())
+                {
+                    awaitCount(server, 1);
+                    server.close();
+                    assertTrue(server.awaitTermination(WAIT));
+                    assertEquals(0, server.activeConnections());
+                    assertEquals(-1, connection.input().read());
+                }
+            }
+            assertTrue(events.remove() instanceof Event.ServerStarted);
+            if (events.peek() instanceof Event.Connected connected)
+            {
+                events.remove();
+                assertEquals(connected.connectionId(), ((Event.Disconnected) events.remove()).connectionId());
+            }
+            assertTrue(events.remove() instanceof Event.ServerStopped);
+            assertTrue(events.isEmpty());
+        }
+    }
+
+    private static void awaitCount(final Server server, final int expected)
+    {
+        final long deadline = System.nanoTime() + WAIT.toNanos();
+        while (server.activeConnections() != expected && System.nanoTime() < deadline)
+        {
+            Thread.yield();
+        }
+        assertEquals(expected, server.activeConnections());
+    }
+
+    @Test
     void cooperativeHandlerCanRequestGracefulShutdown() throws Exception
     {
         final Server[] owner = new Server[1];

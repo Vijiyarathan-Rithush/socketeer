@@ -8,12 +8,11 @@ import java.net.SocketException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -50,9 +49,11 @@ public final class Server implements AutoCloseable
         void handle(Connection connection) throws IOException;
     }
 
+    private static final ThreadFactory HANDLERS = Thread.ofVirtual().name("tcp-handler").factory();
+
     private final Object lifecycle = new Object();
     private final CountDownLatch terminated = new CountDownLatch(1);
-    private final Map<Connection, Thread> active = new HashMap<>();
+    private final List<Worker> active = new ArrayList<>();
     private final Endpoint endpoint;
     private final Handler handler;
     private final SocketOptions options;
@@ -112,8 +113,8 @@ public final class Server implements AutoCloseable
     }
 
     /**
-     * Counts handlers under the registration lock.
-     * @return number of registered handlers, including those finishing cleanup
+     * Counts each admitted socket from the start of setup through handler cleanup.
+     * @return number of occupied connection slots
      */
     public int activeConnections()
     {
@@ -262,38 +263,128 @@ public final class Server implements AutoCloseable
         });
     }
 
-    private boolean register(final Socket socket) throws IOException
+    private boolean register(final Socket socket)
     {
-        // Only the accept thread adds handlers. While it prepares a socket the count can only fall.
-        if (state != State.RUNNING || activeConnections() >= maximum)
-        {
-            return false;
-        }
-        options.apply(socket);
-        final Connection connection = new Connection(socket, events, fixedBinding);
-        final Thread thread = Thread.ofVirtual().name("tcp-" + connection.id())
-                .unstarted(() -> serve(connection));
+        final Worker worker;
         synchronized (lifecycle)
         {
-            if (state != State.RUNNING)
+            if (state != State.RUNNING || active.size() >= maximum)
             {
                 return false;
             }
-            active.put(connection, thread);
+            worker = new Worker(socket, active.size());
+            active.add(worker);
         }
-        // Drain runs on this same accept thread, so it cannot race the start.
+        // The accept thread also owns drain(), so the worker is started before any forced close.
         try
         {
-            thread.start();
+            worker.thread = HANDLERS.newThread(worker);
+            worker.thread.start();
             return true;
         }
         catch (final RuntimeException | Error failure)
         {
-            synchronized (lifecycle)
-            {
-                active.remove(connection);
-            }
+            unregister(worker);
             throw failure;
+        }
+    }
+
+    private void unregister(final Worker worker)
+    {
+        final boolean last;
+        synchronized (lifecycle)
+        {
+            // Order is irrelevant. Fill the vacated slot without shifting the remaining workers.
+            final Worker tail = active.removeLast();
+            if (worker != tail)
+            {
+                active.set(worker.index, tail);
+                tail.index = worker.index;
+            }
+            if (state == State.STOPPING && active.isEmpty())
+            {
+                lifecycle.notifyAll();
+            }
+            last = drained && active.isEmpty() && reporting == 0;
+        }
+        if (last)
+        {
+            stopped();
+        }
+    }
+
+    private final class Worker implements Runnable
+    {
+        private final Socket socket;
+        private Thread thread;
+        private int index;
+        private Connection connection;
+
+        private Worker(final Socket socket, final int index)
+        {
+            this.socket = socket;
+            this.index = index;
+        }
+
+        // Serialize setup with forced shutdown of this socket only. Never call user code here.
+        private synchronized Connection open() throws IOException
+        {
+            if (socket.isClosed())
+            {
+                return null;
+            }
+            try
+            {
+                options.apply(socket);
+                connection = new Connection(socket, events, fixedBinding);
+                return connection;
+            }
+            catch (final IOException | RuntimeException | Error failure)
+            {
+                SocketOptions.cleanup(socket, failure);
+                throw failure;
+            }
+        }
+
+        @Override
+        public void run()
+        {
+            try
+            {
+                final Connection opened = open();
+                if (opened != null)
+                {
+                    serve(opened);
+                }
+            }
+            catch (final IOException failure)
+            {
+                error(Event.Operation.ACCEPT, failure);
+            }
+            finally
+            {
+                unregister(this);
+            }
+        }
+
+        private synchronized void forceClose(final List<Runnable> notifications)
+        {
+            if (connection != null)
+            {
+                connection.forceClose(notifications);
+            }
+            else
+            {
+                try
+                {
+                    socket.close();
+                }
+                catch (final IOException failure)
+                {
+                    notifications.add(() -> error(Event.Operation.CLOSE, failure));
+                }
+            }
+            thread.interrupt();
         }
     }
 
@@ -324,23 +415,6 @@ public final class Server implements AutoCloseable
                 // The connection emitted the failure with its ID before disconnecting.
                 System.getLogger(Server.class.getName()).log(System.Logger.Level.WARNING,
                         "Handler cleanup failed for " + connection.id(), failure);
-            }
-            finally
-            {
-                final boolean last;
-                synchronized (lifecycle)
-                {
-                    active.remove(connection);
-                    if (state == State.STOPPING && active.isEmpty())
-                    {
-                        lifecycle.notifyAll();
-                    }
-                    last = drained && active.isEmpty() && reporting == 0;
-                }
-                if (last)
-                {
-                    stopped();
-                }
             }
         }
     }
@@ -393,7 +467,7 @@ public final class Server implements AutoCloseable
     private void drain()
     {
         final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(grace);
-        final Map<Connection, Thread> remaining;
+        final Worker[] remaining;
         synchronized (lifecycle)
         {
             while (!active.isEmpty())
@@ -413,14 +487,13 @@ public final class Server implements AutoCloseable
                     break;
                 }
             }
-            remaining = Map.copyOf(active);
+            remaining = active.toArray(Worker[]::new);
         }
         final List<Runnable> notifications = new ArrayList<>();
-        remaining.forEach((connection, thread) ->
+        for (final Worker worker : remaining)
         {
-            connection.forceClose(notifications);
-            thread.interrupt();
-        });
+            worker.forceClose(notifications);
+        }
         notifications.forEach(Runnable::run);
         synchronized (lifecycle)
         {
@@ -519,7 +592,7 @@ public final class Server implements AutoCloseable
         }
 
         /**
-         * Bounds registered handlers per server. Excess sockets are closed.
+         * Bounds concurrent connections, including setup and cleanup. Excess sockets are closed.
          * @param count positive limit, default 1024
          * @return this builder
          */

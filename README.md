@@ -121,12 +121,14 @@ protocols. There are no codecs, message events, retries, reconnects, pools or UD
 | `Endpoint` | Immutable textual host and port. Equality uses exact spelling. Construction skips DNS. `toSocketAddress()` attempts resolution and may return an unresolved address. IPv6 input is unbracketed. |
 | `Client` | Immutable and reusable concurrently. Each `connect()` makes one attempt and hands ownership to the caller. Close each returned connection. |
 | `Connection` | One reader and one writer may operate concurrently. Coordinate more users externally. Closing either stream closes the socket. The process-local ID and endpoints survive close. |
-| `Server` | Owns the listener and accepted connections. One virtual thread accepts and one per accepted handler does application work. The handler borrows the connection until it returns. |
+| `Server` | Owns the listener and accepted connections. One virtual thread accepts sockets. Each admitted socket gets a virtual thread for setup and handler execution. The handler borrows the connection until it returns. |
 | `Event` | Sealed observations with timestamps and endpoint snapshots. Listener state shared between threads needs coordination. |
 
 The single exported package holds the public types. Package-private socket setup and event
-dispatch support them. The server locks registration and shutdown transitions, leaving
-ordinary stream transfers independent. Virtual threads do not keep a JVM alive.
+dispatch support them. The server reserves a slot before starting the worker and releases
+it after cleanup. Socket setup runs outside the shared registration lock. During forced shutdown,
+a socket closed before setup produces no connection events. Use `Connection.id()` to distinguish
+connections because the virtual workers share the name `tcp-handler`. Virtual threads do not keep a JVM alive.
 
 **Connection lifecycle.** OPEN can transition to INPUT_SHUTDOWN or OUTPUT_SHUTDOWN.
 Closing the other half closes the socket. Full close is idempotent from any state.
@@ -153,7 +155,7 @@ Invalid settings fail before opening sockets. Unsupported socket options fail se
 | `readTimeout` | zero | No read deadline. A positive timeout raises a recoverable `SocketTimeoutException`. |
 | `shutdownGracePeriod` | 5 s | Maximum graceful drain before forced socket closure. |
 | `backlog` | 128 | OS-dependent pending connection hint. |
-| `maxConnections` | 1024 | Maximum registered handlers. Excess accepted sockets close immediately. |
+| `maxConnections` | 1024 | Maximum occupied slots including setup and cleanup. Excess accepted sockets close immediately. |
 | `tcpNoDelay` | true | Disable Nagle. |
 | `keepAlive` | false | Use OS keepalive probes when enabled. |
 
@@ -227,6 +229,17 @@ The `jdk`, `library`, `one` and `five` client cases share the same sequential JD
 The last two add one and five listeners. Compare `jdkServer` with `libraryServer` separately.
 Both use raw clients and a virtual thread for each accepted connection. GC numbers cover
 the entire benchmark JVM, including both ends of each connection.
+
+To isolate server admission on Linux, compile the benchmark profile and run the following
+command. For comparisons across revisions, use one set of benchmark classes and change only
+the library JAR. Alternate the order of runs to reduce the effect of changes in host load.
+
+```bash
+java -cp "target/socketeer-1.0.0.jar:target/test-classes:$(cat target/benchmark-classpath)" \
+    org.openjdk.jmh.Main ConnectBenchmark -p implementation=libraryServer,jdkServer -t 64 \
+    -wi 5 -w 1s -i 10 -r 1s -f 3 -prof gc -foe true -to 30s \
+    -jvmArgs "-Xms256m -Xmx256m" -rf json -rff target/server.json
+```
 
 The load probe uses virtual threads with 10, 100 and 1000 clients. Its idle heap snapshot includes garbage and both peers.
 Use JFR for retention analysis. The probe includes task scheduling in active time.
