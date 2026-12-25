@@ -121,12 +121,14 @@ protocols. There are no codecs, message events, retries, reconnects, pools or UD
 | `Endpoint` | Immutable textual host and port. Equality uses exact spelling. Construction skips DNS. `toSocketAddress()` attempts resolution and may return an unresolved address. IPv6 input is unbracketed. |
 | `Client` | Immutable and reusable concurrently. Each `connect()` makes one attempt and hands ownership to the caller. Close each returned connection. |
 | `Connection` | One reader and one writer may operate concurrently. Coordinate more users externally. Closing either stream closes the socket. The process-local ID and endpoints survive close. |
-| `Server` | Owns the listener and accepted connections. One virtual thread accepts and one per accepted handler does application work. The handler borrows the connection until it returns. |
+| `Server` | Owns the listener and accepted connections. One virtual thread accepts sockets. Each admitted socket gets a virtual thread for setup and handler execution. The handler borrows the connection until it returns. |
 | `Event` | Sealed observations with timestamps and endpoint snapshots. Listener state shared between threads needs coordination. |
 
 The single exported package holds the public types. Package-private socket setup and event
-dispatch support them. The server locks registration and shutdown transitions, leaving
-ordinary stream transfers independent. Virtual threads do not keep a JVM alive.
+dispatch support them. The server reserves a slot before starting the worker and releases
+it after cleanup. Socket setup runs outside the shared registration lock. During forced shutdown,
+a socket closed before setup produces no connection events. Use `Connection.id()` to distinguish
+connections because the virtual workers share the name `tcp-handler`. Virtual threads do not keep a JVM alive.
 
 **Connection lifecycle.** OPEN can transition to INPUT_SHUTDOWN or OUTPUT_SHUTDOWN.
 Closing the other half closes the socket. Full close is idempotent from any state.
@@ -153,7 +155,7 @@ Invalid settings fail before opening sockets. Unsupported socket options fail se
 | `readTimeout` | zero | No read deadline. A positive timeout raises a recoverable `SocketTimeoutException`. |
 | `shutdownGracePeriod` | 5 s | Maximum graceful drain before forced socket closure. |
 | `backlog` | 128 | OS-dependent pending connection hint. |
-| `maxConnections` | 1024 | Maximum registered handlers. Excess accepted sockets close immediately. |
+| `maxConnections` | 1024 | Maximum occupied slots including setup and cleanup. Excess accepted sockets close immediately. |
 | `tcpNoDelay` | true | Disable Nagle. |
 | `keepAlive` | false | Use OS keepalive probes when enabled. |
 
@@ -200,6 +202,16 @@ dependency tree. Inspect `target/*.jar`, `target/reports/apidocs/`, `target/sure
 
 ### Performance
 
+Reuse a built client for repeated connections. It parses numeric IP literals once and leaves
+hostnames and scoped IPv6 resolution to the JDK on each attempt. A fixed server binding is
+shared across accepted connections. Wildcard bindings preserve the actual local interface.
+Endpoint text is created on demand, including when a listener observes a connection.
+
+For a busy stream, reuse a byte array and process the count returned by each read. An
+application with a known byte count can call `readNBytes(buffer, offset, length)` and check
+the result. Single-byte I/O reuses one scratch byte per direction on first use. Each such
+call still reaches the socket. Use bulk operations whenever the application can batch data.
+
 After benchmark compilation, run `.github/scripts/bench.sh smoke` or
 `.github/scripts/bench.sh full` on Linux. On Windows, use
 `java -cp "target/test-classes;target/classes;$(Get-Content target/benchmark-classpath)" org.openjdk.jmh.Main StreamBenchmark -p size=1024 -p transfer=echo -f 1 -wi 1 -i 1`.
@@ -207,16 +219,61 @@ JMH and its generated code are confined to test scope. Run a clean build when sw
 
 The full run uses three forks, five warmups, ten measurement iterations and the GC profiler.
 Compare identical JDK and library loopback cases with verified payloads and matching socket
-options. Echo samples cover 64 B, 1 KiB, 64 KiB and 1 MiB. Upload includes an acknowledgement.
+options. Single-byte samples exercise `read()` and `write(int)`. Bulk echo covers 64 B, 1 KiB,
+64 KiB and 1 MiB. Upload includes an acknowledgement.
 Duplex exchanges bounded windows in both directions. Multiply operations per second by the
-payload size in MiB for per-direction throughput. Connection cycles include one verified byte
-and use 1 or 64 callers. Compare zero, one and five observers. The load probe uses virtual
-threads with 10, 100 and 1000 clients. Its idle heap snapshot includes garbage and both peers.
+payload size in MiB for per-direction throughput.
+
+Connection cycles include a connect, one verified byte and close, with 1 or 64 callers.
+The `jdk`, `library`, `one` and `five` client cases share the same sequential JDK peer.
+The last two add one and five listeners. Compare `jdkServer` with `libraryServer` separately.
+Both use raw clients and a virtual thread for each accepted connection. GC numbers cover
+the entire benchmark JVM, including both ends of each connection.
+
+To isolate server admission on Linux, compile the benchmark profile and run the following
+command. For comparisons across revisions, use one set of benchmark classes and change only
+the library JAR. Alternate the order of runs to reduce the effect of changes in host load.
+
+```bash
+java -cp "target/socketeer-1.0.0.jar:target/test-classes:$(cat target/benchmark-classpath)" \
+    org.openjdk.jmh.Main ConnectBenchmark -p implementation=libraryServer,jdkServer -t 64 \
+    -wi 5 -w 1s -i 10 -r 1s -f 3 -prof gc -foe true -to 30s \
+    -jvmArgs "-Xms256m -Xmx256m" -rf json -rff target/server.json
+```
+
+The load probe uses virtual threads with 10, 100 and 1000 clients. Its idle heap snapshot includes garbage and both peers.
 Use JFR for retention analysis. The probe includes task scheduling in active time.
 
 Inspect `target/benchmark-results/` for JSON, JSON Lines and environment details. Compare
 medians, tail percentiles and allocations on the same hardware and JDK. Shared runners check
 correctness only. Establish regression thresholds on a stable dedicated runner.
+
+### Tuning small-message latency on OpenJDK 25
+
+For an application with frequent small request/reply exchanges, measure how the JVM waits
+for socket readiness. On Linux with OpenJDK 25.0.2, `-Djdk.pollerMode=SYSTEM_THREADS`
+uses dedicated system threads for polling. Socket handlers still run on virtual threads.
+The switch affects all socket users in the JVM and can change thread usage and throughput.
+Socketeer leaves the process setting to the application.
+
+Run the comparison on the target host with Bash and Python 3. Use a clean environment
+without inherited JVM tuning flags.
+
+```bash
+./mvnw -B -ntp -Pbenchmarks clean test-compile
+.github/scripts/bench.sh latency
+```
+
+One client verifies each 64-byte echo over an established loopback connection. Four rounds
+rotate the order of Socketeer and direct JDK sockets with default and system polling.
+Each case gets a fresh JVM per round. `target/benchmark-results/latency-summary.tsv`
+shows the median of the four p50 values, the median of the four p99 values and the p99
+range in microseconds. The JSON files preserve individual results and JVM arguments.
+
+If the setting improves p99 for your workload, test it with the expected connection count
+and traffic before enabling it in production. Pass the flag before `-jar`, for example
+`java -Djdk.pollerMode=SYSTEM_THREADS -jar app.jar`. Remove the flag to restore the
+JVM default. This is an OpenJDK implementation option. Recheck it on other builds or platforms.
 
 ## GitHub Actions and releases
 

@@ -1,6 +1,7 @@
 package sockets;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.time.Duration;
@@ -15,6 +16,7 @@ import java.util.function.Consumer;
 public final class Client
 {
     private final Endpoint endpoint;
+    private final InetSocketAddress literal;
     private final int timeout;
     private final SocketOptions options;
     private final EventDispatcher events;
@@ -22,9 +24,37 @@ public final class Client
     private Client(final Builder builder)
     {
         endpoint = builder.endpoint;
+        literal = parseLiteral(endpoint);
         timeout = builder.connectTimeout;
         options = new SocketOptions(builder.readTimeout, builder.keepAlive, builder.tcpNoDelay);
         events = new EventDispatcher(builder.listeners);
+    }
+
+    // Only numeric addresses are stable. Leave names and scoped IPv6 to the JDK on each attempt.
+    private static InetSocketAddress parseLiteral(final Endpoint endpoint)
+    {
+        final String host = endpoint.host();
+        if (host.contains("%") || (!Character.isDigit(host.charAt(0)) && !host.contains(":")))
+        {
+            return null;
+        }
+        try
+        {
+            return new InetSocketAddress(InetAddress.ofLiteral(host), endpoint.port());
+        }
+        catch (final IllegalArgumentException notLiteral)
+        {
+            return null;
+        }
+    }
+
+    private InetSocketAddress destination()
+    {
+        if (literal != null)
+        {
+            return literal;
+        }
+        return endpoint.toSocketAddress();
     }
 
     /**
@@ -44,7 +74,7 @@ public final class Client
      */
     public Connection connect() throws ConnectionException
     {
-        final InetSocketAddress address = endpoint.toSocketAddress();
+        final InetSocketAddress address = destination();
         if (!address.isUnresolved() && address.getAddress().isAnyLocalAddress())
         {
             throw new IllegalArgumentException("Cannot connect to wildcard " + endpoint);

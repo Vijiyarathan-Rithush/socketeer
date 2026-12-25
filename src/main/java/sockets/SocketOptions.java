@@ -8,9 +8,19 @@ record SocketOptions(int readTimeout, boolean keepAlive, boolean tcpNoDelay)
 {
     void apply(final Socket socket) throws IOException
     {
-        socket.setSoTimeout(readTimeout);
-        socket.setKeepAlive(keepAlive);
-        socket.setTcpNoDelay(tcpNoDelay);
+        // Both call sites supply fresh JDK sockets. Avoid reapplying disabled defaults.
+        if (readTimeout > 0)
+        {
+            socket.setSoTimeout(readTimeout);
+        }
+        if (keepAlive)
+        {
+            socket.setKeepAlive(true);
+        }
+        if (tcpNoDelay)
+        {
+            socket.setTcpNoDelay(true);
+        }
     }
 
     static int millis(final Duration duration)
