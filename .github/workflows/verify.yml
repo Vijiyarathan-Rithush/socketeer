@@ -1,0 +1,136 @@
+name: Verify TCP library
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+  schedule:
+    - cron: '15 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      benchmarks:
+        description: Run the complete performance matrix
+        type: boolean
+        default: false
+      publish:
+        description: Publish the selected protected release tag to Maven Central
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '25.0.2+10'
+          cache: maven
+          cache-dependency-path: |
+            pom.xml
+            .mvn/wrapper/maven-wrapper.properties
+      - name: Check documentation and release ancestry
+        run: |
+          test "$(git ls-files '*.md')" = README.md
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          fi
+      - name: Compile, test and inspect API documentation
+        run: ./mvnw -B -ntp clean verify
+      - name: Check artifacts, tag and signatures with a disposable key
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            .github/scripts/package.sh "$GITHUB_REF_NAME"
+          else
+            .github/scripts/package.sh
+          fi
+          if .github/scripts/package.sh v0.0.0-invalid; then exit 1; fi
+          version=$(python3 -c "import xml.etree.ElementTree as ET; print(ET.parse('pom.xml').findtext('{*}version'))")
+          .github/scripts/central.sh dry-run "v$version"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: verification
+          retention-days: 30
+          path: |
+            target/surefire-reports/
+            target/failsafe-reports/
+            target/reports/apidocs/
+            target/runtime-dependencies.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: verified-package
+          path: target/release/
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 30 }}
+
+  benchmarks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '25.0.2+10'
+          cache: maven
+          cache-dependency-path: pom.xml
+      - run: ./mvnw -B -ntp -Pbenchmarks test-compile
+      - run: .github/scripts/bench.sh smoke
+      - if: github.event_name == 'schedule' || inputs.benchmarks
+        run: .github/scripts/bench.sh full
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: always()
+        with:
+          name: measurements
+          path: target/benchmark-results/
+          retention-days: 90
+
+  publish:
+    needs: [verify, benchmarks]
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.publish &&
+      github.ref_type == 'tag' && github.ref_protected &&
+      startsWith(github.ref, 'refs/tags/v') && github.repository == 'Vijiyarathan-Rithush/socketeer'
+    environment: maven-central
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: verified-package
+          path: target/release
+      - name: Sign and publish the verified bytes
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
+        run: .github/scripts/central.sh upload "$GITHUB_REF_NAME"
+      - name: Link published coordinates and downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url="https://central.sonatype.com/artifact/io.github.vijiyarathan-rithush/socketeer/${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" target/release/* --verify-tag --generate-notes \
+            --notes "Maven Central $url | Verification $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
