@@ -136,7 +136,7 @@ Remote EOF alone leaves the output usable. Local state cannot prove remote reach
 Closing before startup or a failed bind ends in STOPPED. Repeated starts fail with
 `IllegalStateException`. Read the actual address via `boundEndpoint()` after binding.
 `close()` stops admission and starts a graceful drain. After the grace period, the server
-closes remaining sockets and interrupts workers. Zero requests immediate forced cleanup.
+closes remaining sockets and interrupts workers before dispatching forced disconnects. Zero requests immediate forced cleanup.
 Use `awaitTermination(Duration)` outside callbacks. Zero polls, a negative wait is invalid.
 A false result means work remains. User code that ignores interruption can delay termination.
 

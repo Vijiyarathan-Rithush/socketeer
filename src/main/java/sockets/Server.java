@@ -398,22 +398,13 @@ public final class Server implements AutoCloseable
             }
             remaining = Map.copyOf(active);
         }
+        final List<Runnable> notifications = new ArrayList<>();
         remaining.forEach((connection, thread) ->
         {
-            try
-            {
-                connection.finish(Event.Reason.SERVER_SHUTDOWN);
-            }
-            catch (final IOException failure)
-            {
-                System.getLogger(Server.class.getName()).log(System.Logger.Level.WARNING,
-                        "Forced close failed for " + connection.id(), failure);
-            }
-            finally
-            {
-                thread.interrupt();
-            }
+            connection.forceClose(notifications);
+            thread.interrupt();
         });
+        notifications.forEach(Runnable::run);
         synchronized (lifecycle)
         {
             if (!active.isEmpty() || reporting > 0)
@@ -424,7 +415,6 @@ public final class Server implements AutoCloseable
         }
         stopped();
     }
-
 
     private void stopped()
     {

@@ -188,4 +188,47 @@ final class ConcurrencyIT
         }
         assertTrue(server.awaitTermination(WAIT));
     }
+
+    @Test
+    void slowDisconnectObserverCannotHoldOtherSocketsOpen() throws Exception
+    {
+        final CountDownLatch ready = new CountDownLatch(2);
+        final CountDownLatch release = new CountDownLatch(1);
+        final Server server = server().readTimeout(Duration.ZERO).handle(connection ->
+        {
+            ready.countDown();
+            connection.input().read();
+        }).onEvent(event ->
+        {
+            if (event instanceof Event.Disconnected)
+            {
+                try
+                {
+                    release.await(8, TimeUnit.SECONDS);
+                }
+                catch (final InterruptedException interrupted)
+                {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }).build();
+        try (server)
+        {
+            server.start();
+            final Client client = client(server).readTimeout(Duration.ofSeconds(2)).build();
+            try (final Connection first = client.connect();
+                 final Connection second = client.connect())
+            {
+                assertTrue(ready.await(5, TimeUnit.SECONDS));
+                server.close();
+                assertEquals(-1, first.input().read());
+                assertEquals(-1, second.input().read());
+            }
+            finally
+            {
+                release.countDown();
+            }
+        }
+        assertTrue(server.awaitTermination(WAIT));
+    }
 }

@@ -7,6 +7,7 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.time.Instant;
+import java.util.List;
 import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -244,30 +245,53 @@ public final class Connection implements AutoCloseable
         finish(Event.Reason.LOCAL_CLOSE);
     }
 
-    void finish(final Event.Reason reason) throws IOException
+    private boolean closeSocket() throws IOException
     {
         synchronized (lifecycle)
         {
             if (!isOpen())
             {
-                return;
+                return false;
             }
             state = State.CLOSED;
         }
+        socket.close();
+        return true;
+    }
+
+    // The server closes the entire snapshot before running user code on the drain thread.
+    void forceClose(final List<Runnable> notifications)
+    {
         try
         {
-            socket.close();
+            if (closeSocket() && events.enabled())
+            {
+                notifications.add(() -> disconnected(Event.Reason.SERVER_SHUTDOWN));
+            }
         }
         catch (final IOException failure)
         {
-            try
+            notifications.add(() ->
             {
-                events.emit(new Event.Failure(Instant.now(), remote, OptionalLong.of(id), Event.Operation.CLOSE, failure));
-            }
-            finally
+                System.getLogger(Server.class.getName()).log(System.Logger.Level.WARNING,
+                        "Forced close failed for " + id, failure);
+                closeFailed(failure);
+            });
+        }
+    }
+
+    void finish(final Event.Reason reason) throws IOException
+    {
+        try
+        {
+            if (!closeSocket())
             {
-                disconnected(Event.Reason.IO_FAILURE);
+                return;
             }
+        }
+        catch (final IOException failure)
+        {
+            closeFailed(failure);
             throw failure;
         }
         if (remoteEof && (reason == Event.Reason.LOCAL_CLOSE || reason == Event.Reason.HANDLER_COMPLETED))
@@ -276,6 +300,18 @@ public final class Connection implements AutoCloseable
             return;
         }
         disconnected(reason);
+    }
+
+    private void closeFailed(final IOException failure)
+    {
+        try
+        {
+            events.emit(new Event.Failure(Instant.now(), remote, OptionalLong.of(id), Event.Operation.CLOSE, failure));
+        }
+        finally
+        {
+            disconnected(Event.Reason.IO_FAILURE);
+        }
     }
 
     private void disconnected(final Event.Reason reason)
