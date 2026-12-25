@@ -25,6 +25,8 @@ final class EndpointTest
         assertThrows(IllegalArgumentException.class, () -> Endpoint.of(null, 0));
         assertThrows(IllegalArgumentException.class, () -> Endpoint.of(" ", 0));
         assertThrows(IllegalArgumentException.class, () -> Endpoint.of("[::1]", 1));
+        assertThrows(IllegalArgumentException.class, () -> Endpoint.of("example/path", 2));
+        assertThrows(IllegalArgumentException.class, () -> Endpoint.of("a\u2003b", 3));
         assertThrows(IllegalArgumentException.class, () -> Endpoint.any(-1));
         assertThrows(IllegalArgumentException.class, () -> Endpoint.any(65536));
     }
@@ -38,6 +40,8 @@ final class EndpointTest
         assertThrows(IllegalArgumentException.class, () -> Client.builder().endpoint(Endpoint.of("::1", 0)).build());
         assertThrows(IllegalArgumentException.class,
                 () -> Client.builder().endpoint(Endpoint.of("0.0.0.0", 80)).build().connect());
+        assertThrows(IllegalArgumentException.class,
+                () -> Client.builder().endpoint(Endpoint.of("::", 80)).build().connect());
         assertThrows(IllegalArgumentException.class, () -> Server.builder().maxConnections(0));
         assertThrows(IllegalArgumentException.class, () -> Server.builder().backlog(-1));
         assertThrows(IllegalArgumentException.class, () -> Client.builder().connectTimeout(Duration.ZERO));

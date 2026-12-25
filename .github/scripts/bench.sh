@@ -18,11 +18,13 @@ measure() {
 case ${1:-smoke} in
     smoke)
         measure smoke -f 1 -wi 0 -i 1 -r 100ms 'StreamBenchmark' -p size=1024 -p transfer=echo
-        measure connect-smoke -f 1 -wi 0 -i 1 -r 100ms 'ConnectBenchmark' -p implementation=jdk,library
+        measure single-smoke -f 1 -wi 0 -i 1 -r 100ms StreamBenchmark -p transfer=single -p size=1
+        measure connect-smoke -f 1 -wi 0 -i 1 -r 100ms 'ConnectBenchmark' -p implementation=jdk,library,jdkServer,libraryServer
         java -cp "$cp" sockets.benchmark.LoadProbe 10 > "$out/load-smoke.jsonl"
         ;;
     full)
         common=(-f 3 -wi 5 -i 10 -w 1s -r 1s -prof gc)
+        measure single "${common[@]}" StreamBenchmark -p transfer=single -p size=1
         measure echo "${common[@]}" StreamBenchmark -p transfer=echo
         measure throughput "${common[@]}" StreamBenchmark -p transfer=upload,duplex -p size=65536,1048576 -bm thrpt -tu s
         for count in 10 100 1000; do

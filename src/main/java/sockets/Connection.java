@@ -3,7 +3,7 @@ package sockets;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.InetSocketAddress;
+import java.net.InetAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.time.Instant;
@@ -34,8 +34,9 @@ public final class Connection implements AutoCloseable
     private static final AtomicLong NEXT_ID = new AtomicLong();
     private final long id = NEXT_ID.incrementAndGet();
     private final Socket socket;
-    private final Endpoint local;
-    private final Endpoint remote;
+    private final InetAddress localAddress;
+    private volatile Endpoint local;
+    private volatile Endpoint remote;
     private final EventDispatcher events;
     private final InputStream input;
     private final OutputStream output;
@@ -49,14 +50,27 @@ public final class Connection implements AutoCloseable
 
     Connection(final Socket socket, final EventDispatcher events) throws IOException
     {
+        this(socket, events, null);
+    }
+
+    Connection(final Socket socket, final EventDispatcher events, final Endpoint binding) throws IOException
+    {
         this.socket = socket;
         this.events = events;
         if (events.enabled())
         {
             callbacks = 1;
         }
-        local = Endpoint.from((InetSocketAddress) socket.getLocalSocketAddress());
-        remote = Endpoint.from((InetSocketAddress) socket.getRemoteSocketAddress());
+        // After close, Socket retains the peer and both ports but loses its local address.
+        local = binding;
+        if (binding == null)
+        {
+            localAddress = socket.getLocalAddress();
+        }
+        else
+        {
+            localAddress = null;
+        }
         input = new Input(socket.getInputStream());
         output = new Output(socket.getOutputStream());
     }
@@ -76,7 +90,13 @@ public final class Connection implements AutoCloseable
      */
     public Endpoint localEndpoint()
     {
-        return local;
+        Endpoint snapshot = local;
+        if (snapshot == null)
+        {
+            snapshot = Endpoint.of(localAddress.getHostAddress(), socket.getLocalPort());
+            local = snapshot;
+        }
+        return snapshot;
     }
 
     /**
@@ -85,7 +105,13 @@ public final class Connection implements AutoCloseable
      */
     public Endpoint remoteEndpoint()
     {
-        return remote;
+        Endpoint snapshot = remote;
+        if (snapshot == null)
+        {
+            snapshot = Endpoint.of(socket.getInetAddress().getHostAddress(), socket.getPort());
+            remote = snapshot;
+        }
+        return snapshot;
     }
 
     /**
@@ -177,7 +203,7 @@ public final class Connection implements AutoCloseable
     {
         if (events.enabled())
         {
-            dispatch(new Event.Connected(Instant.now(), id, local, remote));
+            dispatch(new Event.Connected(Instant.now(), id, localEndpoint(), remoteEndpoint()));
         }
     }
 
@@ -193,7 +219,7 @@ public final class Connection implements AutoCloseable
     {
         if (events.enabled())
         {
-            notifyWhileOpen(new Event.Failure(Instant.now(), remote, OptionalLong.of(id), operation, failure));
+            notifyWhileOpen(new Event.Failure(Instant.now(), remoteEndpoint(), OptionalLong.of(id), operation, failure));
         }
     }
 
@@ -306,7 +332,7 @@ public final class Connection implements AutoCloseable
     {
         try
         {
-            events.emit(new Event.Failure(Instant.now(), remote, OptionalLong.of(id), Event.Operation.CLOSE, failure));
+            events.emit(new Event.Failure(Instant.now(), remoteEndpoint(), OptionalLong.of(id), Event.Operation.CLOSE, failure));
         }
         finally
         {
@@ -320,7 +346,7 @@ public final class Connection implements AutoCloseable
         {
             return;
         }
-        final Event.Disconnected event = new Event.Disconnected(Instant.now(), id, remote, reason);
+        final Event.Disconnected event = new Event.Disconnected(Instant.now(), id, remoteEndpoint(), reason);
         synchronized (lifecycle)
         {
             if (callbacks > 0)
@@ -364,6 +390,7 @@ public final class Connection implements AutoCloseable
     private final class Input extends InputStream
     {
         private final InputStream delegate;
+        private byte[] singleByte;
 
         private Input(final InputStream delegate)
         {
@@ -382,14 +409,16 @@ public final class Connection implements AutoCloseable
         @Override
         public int read() throws IOException
         {
-            try
+            // One reader owns this scratch byte. Bulk-only connections never allocate it.
+            if (singleByte == null)
             {
-                return observed(delegate.read());
+                singleByte = new byte[1];
             }
-            catch (final IOException failure)
+            if (read(singleByte, 0, 1) < 0)
             {
-                throw failed(Event.Operation.READ, failure);
+                return -1;
             }
+            return Byte.toUnsignedInt(singleByte[0]);
         }
 
         @Override
@@ -421,6 +450,7 @@ public final class Connection implements AutoCloseable
     private final class Output extends OutputStream
     {
         private final OutputStream delegate;
+        private byte[] singleByte;
 
         private Output(final OutputStream delegate)
         {
@@ -430,14 +460,12 @@ public final class Connection implements AutoCloseable
         @Override
         public void write(final int value) throws IOException
         {
-            try
+            if (singleByte == null)
             {
-                delegate.write(value);
+                singleByte = new byte[1];
             }
-            catch (final IOException failure)
-            {
-                throw failed(Event.Operation.WRITE, failure);
-            }
+            singleByte[0] = (byte) value;
+            write(singleByte, 0, 1);
         }
 
         @Override

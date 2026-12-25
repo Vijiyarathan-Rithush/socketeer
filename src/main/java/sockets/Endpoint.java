@@ -16,10 +16,17 @@ public record Endpoint(String host, int port)
      */
     public Endpoint
     {
-        if (host == null || host.isEmpty() || host.chars().anyMatch(Character::isWhitespace)
-                || host.contains("[") || host.contains("]") || host.contains("/"))
+        if (host == null || host.isEmpty())
         {
             throw new IllegalArgumentException("Expected a hostname or unbracketed IP address");
+        }
+        for (int index = 0; index < host.length(); index++)
+        {
+            final char value = host.charAt(index);
+            if (value == '[' || value == ']' || value == '/' || Character.isWhitespace(value))
+            {
+                throw new IllegalArgumentException("Expected a hostname or unbracketed IP address");
+            }
         }
         if (port < 0 || port > 65535)
         {

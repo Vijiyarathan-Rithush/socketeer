@@ -110,6 +110,16 @@ public class StreamBenchmark
 
     private void exchange(final InputStream source, final OutputStream sink) throws IOException
     {
+        if (transfer.equals("single"))
+        {
+            int value;
+            while ((value = source.read()) != -1)
+            {
+                sink.write(value);
+                sink.flush();
+            }
+            return;
+        }
         final byte[] buffer = new byte[size];
         if (transfer.equals("duplex"))
         {
@@ -172,6 +182,16 @@ public class StreamBenchmark
     @Benchmark
     public void roundTrip() throws IOException
     {
+        if (transfer.equals("single"))
+        {
+            output.write(payload[0]);
+            output.flush();
+            if (input.read() != Byte.toUnsignedInt(payload[0]))
+            {
+                throw new IOException("Single-byte echo mismatch");
+            }
+            return;
+        }
         if (transfer.equals("duplex"))
         {
             output.write(1);

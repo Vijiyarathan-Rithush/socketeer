@@ -200,6 +200,16 @@ dependency tree. Inspect `target/*.jar`, `target/reports/apidocs/`, `target/sure
 
 ### Performance
 
+Reuse a built client for repeated connections. It parses numeric IP literals once and leaves
+hostnames and scoped IPv6 resolution to the JDK on each attempt. A fixed server binding is
+shared across accepted connections. Wildcard bindings preserve the actual local interface.
+Endpoint text is created on demand, including when a listener observes a connection.
+
+For a busy stream, reuse a byte array and process the count returned by each read. An
+application with a known byte count can call `readNBytes(buffer, offset, length)` and check
+the result. Single-byte I/O reuses one scratch byte per direction on first use. Each such
+call still reaches the socket. Use bulk operations whenever the application can batch data.
+
 After benchmark compilation, run `.github/scripts/bench.sh smoke` or
 `.github/scripts/bench.sh full` on Linux. On Windows, use
 `java -cp "target/test-classes;target/classes;$(Get-Content target/benchmark-classpath)" org.openjdk.jmh.Main StreamBenchmark -p size=1024 -p transfer=echo -f 1 -wi 1 -i 1`.
@@ -207,11 +217,18 @@ JMH and its generated code are confined to test scope. Run a clean build when sw
 
 The full run uses three forks, five warmups, ten measurement iterations and the GC profiler.
 Compare identical JDK and library loopback cases with verified payloads and matching socket
-options. Echo samples cover 64 B, 1 KiB, 64 KiB and 1 MiB. Upload includes an acknowledgement.
+options. Single-byte samples exercise `read()` and `write(int)`. Bulk echo covers 64 B, 1 KiB,
+64 KiB and 1 MiB. Upload includes an acknowledgement.
 Duplex exchanges bounded windows in both directions. Multiply operations per second by the
-payload size in MiB for per-direction throughput. Connection cycles include one verified byte
-and use 1 or 64 callers. Compare zero, one and five observers. The load probe uses virtual
-threads with 10, 100 and 1000 clients. Its idle heap snapshot includes garbage and both peers.
+payload size in MiB for per-direction throughput.
+
+Connection cycles include a connect, one verified byte and close, with 1 or 64 callers.
+The `jdk`, `library`, `one` and `five` client cases share the same sequential JDK peer.
+The last two add one and five listeners. Compare `jdkServer` with `libraryServer` separately.
+Both use raw clients and a virtual thread for each accepted connection. GC numbers cover
+the entire benchmark JVM, including both ends of each connection.
+
+The load probe uses virtual threads with 10, 100 and 1000 clients. Its idle heap snapshot includes garbage and both peers.
 Use JFR for retention analysis. The probe includes task scheduling in active time.
 
 Inspect `target/benchmark-results/` for JSON, JSON Lines and environment details. Compare

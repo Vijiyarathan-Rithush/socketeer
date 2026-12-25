@@ -65,6 +65,7 @@ public final class Server implements AutoCloseable
     private boolean drained;
     private int reporting;
     private ServerSocket listener;
+    private Endpoint fixedBinding;
 
     private Server(final Builder builder)
     {
@@ -151,6 +152,10 @@ public final class Server implements AutoCloseable
                 listener = new ServerSocket();
                 listener.bind(address, backlog);
                 bound = Endpoint.from((InetSocketAddress) listener.getLocalSocketAddress());
+                if (!listener.getInetAddress().isAnyLocalAddress())
+                {
+                    fixedBinding = bound;
+                }
                 state = State.RUNNING;
             }
             events.emit(new Event.ServerStarted(Instant.now(), bound));
@@ -259,27 +264,36 @@ public final class Server implements AutoCloseable
 
     private boolean register(final Socket socket) throws IOException
     {
+        // Only the accept thread adds handlers. While it prepares a socket the count can only fall.
+        if (state != State.RUNNING || activeConnections() >= maximum)
+        {
+            return false;
+        }
+        options.apply(socket);
+        final Connection connection = new Connection(socket, events, fixedBinding);
+        final Thread thread = Thread.ofVirtual().name("tcp-" + connection.id())
+                .unstarted(() -> serve(connection));
         synchronized (lifecycle)
         {
-            if (state != State.RUNNING || active.size() >= maximum)
+            if (state != State.RUNNING)
             {
                 return false;
             }
-            options.apply(socket);
-            final Connection connection = new Connection(socket, events);
-            final Thread thread = Thread.ofVirtual().name("tcp-" + connection.id())
-                    .unstarted(() -> serve(connection));
             active.put(connection, thread);
-            try
-            {
-                thread.start();
-            }
-            catch (final RuntimeException | Error failure)
+        }
+        // Drain runs on this same accept thread, so it cannot race the start.
+        try
+        {
+            thread.start();
+            return true;
+        }
+        catch (final RuntimeException | Error failure)
+        {
+            synchronized (lifecycle)
             {
                 active.remove(connection);
-                throw failure;
             }
-            return true;
+            throw failure;
         }
     }
 
@@ -317,7 +331,10 @@ public final class Server implements AutoCloseable
                 synchronized (lifecycle)
                 {
                     active.remove(connection);
-                    lifecycle.notifyAll();
+                    if (state == State.STOPPING && active.isEmpty())
+                    {
+                        lifecycle.notifyAll();
+                    }
                     last = drained && active.isEmpty() && reporting == 0;
                 }
                 if (last)
