@@ -248,6 +248,33 @@ Inspect `target/benchmark-results/` for JSON, JSON Lines and environment details
 medians, tail percentiles and allocations on the same hardware and JDK. Shared runners check
 correctness only. Establish regression thresholds on a stable dedicated runner.
 
+### Tuning small-message latency on OpenJDK 25
+
+For an application with frequent small request/reply exchanges, measure how the JVM waits
+for socket readiness. On Linux with OpenJDK 25.0.2, `-Djdk.pollerMode=SYSTEM_THREADS`
+uses dedicated system threads for polling. Socket handlers still run on virtual threads.
+The switch affects all socket users in the JVM and can change thread usage and throughput.
+Socketeer leaves the process setting to the application.
+
+Run the comparison on the target host with Bash and Python 3. Use a clean environment
+without inherited JVM tuning flags.
+
+```bash
+./mvnw -B -ntp -Pbenchmarks clean test-compile
+.github/scripts/bench.sh latency
+```
+
+One client verifies each 64-byte echo over an established loopback connection. Four rounds
+rotate the order of Socketeer and direct JDK sockets with default and system polling.
+Each case gets a fresh JVM per round. `target/benchmark-results/latency-summary.tsv`
+shows the median of the four p50 values, the median of the four p99 values and the p99
+range in microseconds. The JSON files preserve individual results and JVM arguments.
+
+If the setting improves p99 for your workload, test it with the expected connection count
+and traffic before enabling it in production. Pass the flag before `-jar`, for example
+`java -Djdk.pollerMode=SYSTEM_THREADS -jar app.jar`. Remove the flag to restore the
+JVM default. This is an OpenJDK implementation option. Recheck it on other builds or platforms.
+
 ## GitHub Actions and releases
 
 ```mermaid
